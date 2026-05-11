@@ -1,22 +1,12 @@
 {
-  "name": "hash256-miner",
-  "version": "2.0.0",
-  "description": "Enhanced CLI miner for HASH256 with multi-wallet support",
-  "main": "miner.js",
+  "name": "hash256-miner-auto-epoch",
+  "version": "1.0.0",
+  "main": "miner-auto-epoch.js",
   "scripts": {
-    "start": "node miner.js",
-    "check": "node check-state.js",
-    "single": "node miner.js --single"
+    "start": "node miner-auto-epoch.js"
   },
-  "keywords": ["hash256", "ethereum", "miner", "cli"],
-  "author": "",
-  "license": "MIT",
   "dependencies": {
     "dotenv": "^16.4.7",
-    "ethers": "^6.13.5",
-    "yargs": "^17.7.2"
-  },
-  "engines": {
-    "node": ">=18"
+    "ethers": "^5.7.2"
   }
 }
