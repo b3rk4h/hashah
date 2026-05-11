@@ -1,285 +1,374 @@
 /**
- * HASH256 Miner v2.1 - Enhanced Edition
- * ✅ Multi-wallet support | ✅ BigInt-safe | ✅ RPC fallback | ✅ Auto epoch refresh
+ * HASH256 Miner - Auto Epoch Edition
+ * ✅ Visual dashboard | ✅ Auto epoch detection | ✅ Auto challenge refresh | ✅ ethers v5
  */
 
 require("dotenv").config();
 const { ethers } = require("ethers");
-const yargs = require("yargs/yargs");
-const { hideBin } = require("yargs/helpers");
-const fs = require("fs");
 const crypto = require("crypto");
 
 // ============================================================================
 // KONFIGURASI
 // ============================================================================
-const CONTRACT_ADDRESS = "0xAC7b5d06fa1e77D08aea40d46cB7C5923A87A0cc";
+const CONTRACT = "0xAC7b5d06fa1e77D08aea40d46cB7C5923A87A0cc";
 const ABI = [
   "function getChallenge(address miner) view returns (bytes32)",
-  "function miningState() view returns (uint256 era,uint256 reward,uint256 difficulty,uint256 minted,uint256 remaining,uint256 epoch,uint256 epochBlocksLeft_)",
+  "function miningState() view returns (uint256,uint256,uint256,uint256,uint256,uint256,uint256)",
   "function mine(uint256 nonce) returns (bool)"
 ];
 
-const RPC_FALLBACKS = [
-  "https://ethereum-rpc.publicnode.com",
-  "https://eth.llamarpc.com",
-  "https://rpc.ankr.com/eth",
-  "https://cloudflare-eth.com",
-  "https://eth-mainnet.public.blastapi.io"
-];
+// Config mining
+const CONFIG = {
+  rpcUrl: process.env.RPC_URL || "https://eth.llamarpc.com",
+  privateKey: process.env.PRIVATE_KEY,
+  epochCheckInterval: 10000,        // Cek epoch tiap 10 detik
+  progressUpdateEvery: 50000,       // Update UI tiap 50k hashes
+  cpuYieldEvery: 1000,              // Yield CPU tiap 1k hashes agar tidak 100%
+  gasLimit: 200000
+};
 
-const argv = yargs(hideBin(process.argv))
-  .option('single', { type: 'boolean', description: 'Gunakan single wallet dari .env' })
-  .option('wallets', { type: 'string', default: 'wallets.json', description: 'Path ke file daftar wallet JSON' })
-  .option('interval', { type: 'number', default: 10000, description: 'Interval cek epoch change (ms)' })
-  .option('gas-price', { type: 'string', description: 'Fixed gas price dalam gwei (opsional)' })
-  .parseSync();
+// Validate env
+if (!CONFIG.privateKey) {
+  console.error("❌ PRIVATE_KEY tidak ditemukan di .env!");
+  process.exit(1);
+}
 
 // ============================================================================
-// UTILS & HELPERS
+// TERMINAL UI HELPERS
 // ============================================================================
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const COLORS = {
+  reset: '\x1B[0m', bright: '\x1B[1m', green: '\x1B[32m',
+  yellow: '\x1B[33m', blue: '\x1B[34m', cyan: '\x1B[36m',
+  red: '\x1B[31m', magenta: '\x1B[35m', gray: '\x1B[90m'
+};
+const c = (text, color) => `${COLORS[color] || ''}${text}${COLORS.reset}`;
+const clear = () => process.stdout.write('\x1Bc');
+const goto = (r, c) => process.stdout.write(`\x1B[${r};${c}H`);
+const hideCursor = () => process.stdout.write('\x1B[?25l');
+const showCursor = () => process.stdout.write('\x1B[?25h');
 
-function log(level, message, data = null) {
-  const levels = { debug: 0, info: 1, warn: 2, error: 3 };
-  const currentLevel = levels[process.env.LOG_LEVEL || 'info'] ?? 1;
-  
-  if (levels[level] >= currentLevel) {
-    const timestamp = new Date().toISOString();
-    console.log(`[${timestamp}] [${level.toUpperCase()}] ${message}`);
-    if (data !== null) {
-      console.log(typeof data === 'object' ? JSON.stringify(data, null, 2) : data);
-    }
+// ============================================================================
+// DASHBOARD CLASS
+// ============================================================================
+class Dashboard {
+  constructor(walletAddr) {
+    this.wallet = walletAddr;
+    this.stats = {
+      hashes: ethers.BigNumber.from(0),
+      startTime: Date.now(),
+      hashrate: '0',
+      status: 'init',
+      epoch: '-',
+      difficulty: '-',
+      challenge: '-',
+      blocksLeft: '-',
+      lastFound: null,
+      totalFound: 0,
+      epochChanges: 0
+    };
+    this.spinnerIdx = 0;
   }
-}
 
-function sanitizePrivateKey(key) {
-  if (!key) return null;
-  let cleaned = key.trim().replace(/^["']|["']$/g, '');
-  if (!cleaned.startsWith('0x')) cleaned = '0x' + cleaned;
-  cleaned = cleaned.replace(/^0x(0x)*/, '0x');
-  return /^0x[a-fA-F0-9]{64}$/.test(cleaned) ? cleaned : null;
-}
-
-function randomNonce() {
-  const bytes = crypto.getRandomValues(new Uint8Array(8));
-  const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-  return BigInt("0x" + hex);
-}
-
-function formatBigInt(value, decimals = 18) {
-  try { return ethers.formatUnits(BigInt(value), decimals); }
-  catch { return value?.toString?.() || String(value); }
-}
-
-// ============================================================================
-// PROVIDER & CONNECTION
-// ============================================================================
-
-async function createProviderWithFallback(baseUrls) {
-  let lastError = null;
-  const urls = [...new Set(baseUrls.filter(Boolean))];
-  
-  for (const url of urls) {
-    try {
-      const provider = new ethers.JsonRpcProvider(url, undefined, {
-        staticNetwork: ethers.Network.from("mainnet"),
-        batchMaxCount: 1
-      });
-      await provider.getBlockNumber();
-      log('info', `✅ Connected to RPC: ${url}`);
-      return provider;
-    } catch (err) {
-      lastError = err;
-      log('warn', `❌ Failed RPC ${url}: ${err.shortMessage || err.message}`);
-      await new Promise(resolve => setTimeout(resolve, 800));
+  update(updates) {
+    Object.assign(this.stats, updates);
+    if (updates.hashes !== undefined) {
+      const elapsed = (Date.now() - this.stats.startTime) / 1000;
+      this.stats.hashrate = elapsed > 0 
+        ? this.stats.hashes.div(Math.floor(elapsed * 1000)).toString()
+        : '0';
     }
+    this.render();
   }
-  throw new Error(`❌ Semua RPC endpoint gagal: ${lastError?.shortMessage || lastError?.message}`);
-}
 
-// ============================================================================
-// WALLET MANAGEMENT
-// ============================================================================
-
-function loadWallets(provider) {
-  if (argv.single || !fs.existsSync(argv.wallets)) {
-    const privateKey = sanitizePrivateKey(process.env.PRIVATE_KEY);
-    if (!privateKey) throw new Error("❌ PRIVATE_KEY tidak valid di .env! (harus 0x + 64 hex chars)");
+  render() {
+    const s = this.stats;
+    const elapsed = ((Date.now() - s.startTime) / 1000).toFixed(1);
+    const spin = SPINNER[this.spinnerIdx++ % SPINNER.length];
     
-    const wallet = new ethers.Wallet(privateKey, provider);
-    log('info', `🔑 Single wallet mode: ${wallet.address}`);
-    return [wallet];
-  }
-  
-  let walletsData;
-  try { 
-    walletsData = JSON.parse(fs.readFileSync(argv.wallets, 'utf8')); 
-  } catch (err) { 
-    throw new Error(`❌ Gagal baca ${argv.wallets}: ${err.message}`); 
-  }
-  if (!Array.isArray(walletsData)) throw new Error("❌ wallets.json harus berisi array");
-  
-  const wallets = [];
-  for (const [idx, w] of walletsData.entries()) {
-    if (w.enabled === false || !w.privateKey) continue;
+    const statusText = {
+      init: c('🔄 Initializing...', 'yellow'),
+      mining: c(`${spin} Mining (Epoch #${s.epoch})`, 'cyan'),
+      epoch_change: c('🔄 Epoch Changed! Fetching new challenge...', 'yellow'),
+      found: c('✅ Solution Found!', 'green'),
+      submitting: c('📤 Submitting TX...', 'yellow'),
+      success: c('🎉 Mined Successfully!', 'green'),
+      error: c('❌ Error', 'red')
+    }[s.status] || statusText.mining;
+
+    const lines = [
+      '',
+      c('═'.repeat(62), 'bright'),
+      c(`  ⛏️  HASH256 MINER - Auto Epoch v1.0`, 'bright'),
+      c('═'.repeat(62), 'bright'),
+      '',
+      `  🔑 Wallet:   ${c(this.wallet.slice(0,10)+'...', 'cyan')}`,
+      `  📦 Contract: ${c(CONTRACT.slice(0,10)+'...', 'cyan')}`,
+      '',
+      c('─'.repeat(62), 'bright'),
+      `  📊 MINING STATUS`,
+      c('─'.repeat(62), 'bright'),
+      `  ${statusText}`,
+      '',
+      `  ⚡ Hashrate:  ${c(s.hashrate + ' H/s', 'yellow')}`,
+      `  🔢 Hashes:    ${c(s.hashes.toString(), 'blue')}`,
+      `  ⏱️  Elapsed:   ${c(elapsed + 's', 'blue')}`,
+      `  🏆 Found:     ${c(s.totalFound + ' solution(s)', 'green')}`,
+      `  🔄 Epochs:    ${c(s.epochChanges + ' change(s)', 'magenta')}`,
+      '',
+      c('─'.repeat(62), 'bright'),
+      `  🌐 NETWORK INFO`,
+      c('─'.repeat(62), 'bright'),
+      `  🔄 Current Epoch: ${c(s.epoch, 'magenta')}`,
+      `  🎯 Difficulty:    ${c(s.difficulty.slice(0,18)+'...', 'magenta')}`,
+      `  ⏱️  Blocks Left:   ${c(s.blocksLeft + ` (~${Number(s.blocksLeft||0)*12}s)`, 'magenta')}`,
+      s.challenge ? `  🔐 Challenge: ${c(s.challenge.slice(0,20)+'...', 'cyan')}` : '',
+      s.lastFound ? `  💎 Last Success: ${c(s.lastFound, 'green')}` : '',
+      '',
+      c('─'.repeat(62), 'bright'),
+      `  ${c('Ctrl+C to stop | Auto epoch detection: ON', 'gray')}`,
+      ''
+    ];
     
-    const privateKey = sanitizePrivateKey(w.privateKey);
-    if (!privateKey) {
-      const walletName = w.name || `#${idx + 1}`;
-      log('warn', `⚠️  Skip wallet "${walletName}": invalid key`);
-      continue;
-    }
-    wallets.push(new ethers.Wallet(privateKey, provider));
+    goto(1,1);
+    console.log(lines.join('\n'));
   }
-  
-  if (wallets.length === 0) throw new Error("❌ Tidak ada wallet valid");
-  return wallets;
+
+  destroy() {
+    showCursor();
+    goto(100,1);
+  }
 }
 
 // ============================================================================
-// MINING LOGIC
+// MINING ENGINE
 // ============================================================================
+class MiningEngine {
+  constructor(contract, wallet, dashboard) {
+    this.contract = contract;
+    this.wallet = wallet;
+    this.dashboard = dashboard;
+    this.running = true;
+    this.currentEpoch = null;
+    this.currentChallenge = null;
+    this.currentDifficulty = null;
+    this.nonce = null;
+  }
 
-async function mineForWallet(wallet, contract, challenge, difficulty, abortSignal) {
-  let nonce = randomNonce();
-  let hashes = 0n;
-  const startTime = Date.now();
-  const walletShort = wallet.address.slice(2, 8);
-  
-  log('debug', `🎯 Start mining for ${wallet.address}`);
+  async init() {
+    console.log(`  📡 Connecting to ${CONFIG.rpcUrl}...`);
+    await this.refreshChainData();
+    this.nonce = this.randomNonce();
+    console.log(`  ✅ Ready! Starting mining loop...\n`);
+  }
 
-  while (!abortSignal.aborted) {
+  randomNonce() {
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    const hex = Array.from(bytes).map(b => b.toString(16).padStart(2,'0')).join('');
+    return ethers.BigNumber.from("0x" + hex);
+  }
+
+  async refreshChainData() {
     try {
-      // 1. Hitung hash
-      const hash = ethers.solidityPackedKeccak256(["bytes32", "uint256"], [challenge, nonce]);
-      const hashNum = BigInt(hash);
-      hashes++;
-
-      // 2. Cek difficulty
-      if (hashNum < difficulty) {
-        const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
-        log('info', `✅ FOUND SOLUTION! Wallet: ${wallet.address.slice(0,10)}... | Nonce: ${nonce}`);
-
-        const txOptions = { gasLimit: 200000 };
-        if (argv['gas-price']) {
-          const gwei = BigInt(argv['gas-price']);
-          txOptions.maxFeePerGas = gwei * 1_000_000_000n;
-          txOptions.maxPriorityFeePerGas = 2_000_000_000n;
-        }
-
-        // 3. Submit TX
-        try {
-          const tx = await contract.connect(wallet).mine(nonce, txOptions);
-          log('info', `📤 TX submitted: ${tx.hash}`);
-          
-          const receipt = await tx.wait();
-          log('info', `✅ MINED SUCCESS! Block #${receipt.blockNumber}`);
-          return true;
-        } catch (txErr) {
-          log('warn', `❌ TX failed: ${txErr?.shortMessage || txErr?.message}`);
-          return false;
-        }
-      }
-    } catch (hashErr) {
-      log('error', `💥 Hashing error: ${hashErr.message}`);
-    }
-
-    // Increment & Progress
-    nonce++;
-    if (hashes % 100000n === 0n) {
-      const elapsed = (Date.now() - startTime) / 1000;
-      const rate = BigInt(Math.floor(elapsed * 1000)) > 0n 
-        ? (hashes / BigInt(Math.floor(elapsed * 1000))) 
-        : 0n;
-      process.stdout.write(`\r⚡ ${walletShort}: ${hashes} hashes | ~${rate.toString()} H/s`);
-    }
-  }
-  return false;
-}
-
-// ============================================================================
-// EPOCH & CHALLENGE MANAGEMENT
-// ============================================================================
-
-async function refreshChallengeIfNeeded(contract, wallets, currentEpoch) {
-  try {
-    const state = await contract.miningState();
-    const newEpoch = state.epoch.toString();
-    const difficulty = state.difficulty;
-    const blocksLeft = Number(state.epochBlocksLeft_) * 12;
-
-    if (newEpoch !== currentEpoch) {
-      log('info', `🔄 Epoch changed: ${currentEpoch} → ${newEpoch}`);
-      log('info', `   Reward: ${formatBigInt(state.reward)} HASH | Difficulty: ${difficulty.toString()}`);
-      log('info', `   Blocks left: ${state.epochBlocksLeft_.toString()} (~${blocksLeft}s)`);
+      const state = await this.contract.miningState();
+      const [, , difficulty, , , epoch, blocksLeft] = state;
+      const challenge = await this.contract.getChallenge(this.wallet.address);
       
-      const challenges = await Promise.all(wallets.map(w => contract.getChallenge(w.address)));
-      return { difficulty, challenges, epoch: newEpoch };
-    }
-  } catch (err) {
-    log('warn', `⚠️  Gagal refresh challenge: ${err.shortMessage || err.message}`);
-  }
-  return null;
-}
-
-// ============================================================================
-// MAIN ENTRY POINT
-// ============================================================================
-
-async function main() {
-  console.log("\n⛏️  HASH256 MINER v2.1 - Starting...\n");
-
-  if (!process.env.RPC_URL) { 
-    console.error("❌ RPC_URL missing in .env"); 
-    process.exit(1); 
-  }
-
-  const provider = await createProviderWithFallback([process.env.RPC_URL, ...RPC_FALLBACKS]);
-  const contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, provider);
-  const wallets = loadWallets(provider);
-  log('info', `🚀 Starting miner with ${wallets.length} wallet(s)`);
-
-  let miningData = await refreshChallengeIfNeeded(contract, wallets, null);
-  if (!miningData) { 
-    log('error', "❌ Failed to fetch initial challenge"); 
-    process.exit(1); 
-  }
-  
-  let currentEpoch = miningData.epoch;
-  let abortController = new AbortController();
-
-  const startMining = (data) => {
-    abortController.abort();
-    abortController = new AbortController();
-    return wallets.map((wallet, idx) => 
-      mineForWallet(wallet, contract, data.challenges[idx], data.difficulty, abortController.signal)
-    );
-  };
-
-  let miningPromises = startMining(miningData);
-  log('info', "⛏️  Mining active. Waiting for solution...\n");
-
-  if (process.env.REFRESH_EPOCH !== 'false') {
-    const interval = setInterval(async () => {
-      const newData = await refreshChallengeIfNeeded(contract, wallets, currentEpoch);
-      if (newData) {
-        log('info', `🔄 Epoch update detected, refreshing...`);
-        currentEpoch = newData.epoch;
-        miningPromises = startMining(newData);
+      const epochStr = epoch.toString();
+      const isEpochChanged = epochStr !== this.currentEpoch;
+      
+      if (isEpochChanged && this.currentEpoch !== null) {
+        this.dashboard.update({ 
+          status: 'epoch_change',
+          epochChanges: this.dashboard.stats.epochChanges + 1
+        });
+        console.log(`\n  🔄 Epoch changed: #${this.currentEpoch} → #${epochStr}`);
+        console.log(`  🔐 New challenge fetched for ${this.wallet.address.slice(0,10)}...\n`);
       }
-    }, argv.interval);
-
-    process.on('SIGINT', () => { clearInterval(interval); abortController.abort(); process.exit(0); });
-    process.on('SIGTERM', () => { clearInterval(interval); abortController.abort(); process.exit(0); });
+      
+      this.currentEpoch = epochStr;
+      this.currentDifficulty = difficulty;
+      this.currentChallenge = challenge;
+      
+      this.dashboard.update({
+        epoch: epochStr,
+        difficulty: difficulty.toString(),
+        blocksLeft: blocksLeft.toString(),
+        challenge: challenge,
+        status: 'mining'
+      });
+      
+      return true;
+    } catch (err) {
+      console.log(`  ⚠️  Failed to refresh: ${err.message || err}`);
+      return false;
+    }
   }
 
-  try {
-    await Promise.race(miningPromises);
-    log('info', "🔁 Solution submitted, continuing mining...\n");
-    setTimeout(() => main().catch(console.error), 2000);
-  } catch (err) {
-    if (err.name !== 'AbortError') log('error', '💥 Mining error', err.message);
+  async mineLoop() {
+    while (this.running) {
+      // Pastikan kita punya challenge valid
+      if (!this.currentChallenge) {
+        await this.refreshChainData();
+        await this.sleep(2000);
+        continue;
+      }
+
+      // Hitung hash
+      const hash = ethers.utils.solidityKeccak256(
+        ["bytes32", "uint256"],
+        [this.currentChallenge, this.nonce]
+      );
+      const hashNum = ethers.BigNumber.from(hash);
+      
+      this.dashboard.update({ hashes: this.dashboard.stats.hashes.add(1) });
+
+      // Cek solution
+      if (hashNum.lt(this.currentDifficulty)) {
+        await this.handleSolutionFound(hash, this.nonce);
+        // Setelah submit, refresh challenge untuk antisipasi epoch change
+        await this.refreshChainData();
+        this.nonce = this.randomNonce();
+        continue;
+      }
+
+      // Progress update
+      if (this.dashboard.stats.hashes.mod(CONFIG.progressUpdateEvery).eq(0)) {
+        this.dashboard.render();
+      }
+
+      // CPU yield agar tidak 100%
+      if (this.dashboard.stats.hashes.mod(CONFIG.cpuYieldEvery).eq(0)) {
+        await this.sleep(0); // setImmediate via Promise
+      }
+
+      this.nonce = this.nonce.add(1);
+    }
+  }
+
+  async handleSolutionFound(hash, nonce) {
+    const elapsed = ((Date.now() - this.dashboard.stats.startTime) / 1000).toFixed(2);
+    
+    this.dashboard.update({ status: 'found' });
+    console.log(`\n  ✅ SOLUTION FOUND!`);
+    console.log(`     Nonce: ${nonce.toString()}`);
+    console.log(`     Hash:  ${hash}`);
+    console.log(`     Tried: ${this.dashboard.stats.hashes.toString()} hashes in ${elapsed}s\n`);
+
+    // Submit TX
+    this.dashboard.update({ status: 'submitting' });
+    try {
+      const tx = await this.contract.mine(nonce, { gasLimit: CONFIG.gasLimit });
+      console.log(`  📤 TX Submitted: ${tx.hash}\n`);
+      
+      const receipt = await tx.wait();
+      this.dashboard.update({ 
+        status: 'success',
+        totalFound: this.dashboard.stats.totalFound + 1,
+        lastFound: `Block #${receipt.blockNumber}`
+      });
+      console.log(`  🎉 MINED! Block #${receipt.blockNumber}\n`);
+      
+      // Reset counter untuk next round
+      this.dashboard.stats.hashes = ethers.BigNumber.from(0);
+      this.dashboard.stats.startTime = Date.now();
+      
+    } catch (txErr) {
+      this.dashboard.update({ status: 'error' });
+      console.log(`  ❌ TX Failed: ${txErr.message || txErr}\n`);
+      await this.sleep(2000);
+    }
+  }
+
+  async epochMonitor() {
+    console.log(`  👁️  Epoch monitor started (check every ${CONFIG.epochCheckInterval}ms)\n`);
+    
+    while (this.running) {
+      await this.sleep(CONFIG.epochCheckInterval);
+      
+      try {
+        const state = await this.contract.miningState();
+        const [, , , , , epoch] = state;
+        const newEpoch = epoch.toString();
+        
+        if (newEpoch !== this.currentEpoch) {
+          console.log(`\n  🔔 Epoch change detected: #${this.currentEpoch} → #${newEpoch}`);
+          await this.refreshChainData();
+          // Reset nonce untuk challenge baru
+          this.nonce = this.randomNonce();
+          console.log(`  ✅ Mining resumed with new challenge\n`);
+        }
+      } catch (err) {
+        // Ignore monitor errors, retry next interval
+        if (process.env.DEBUG) {
+          console.log(`  ⚠️  Monitor error: ${err.message}`);
+        }
+      }
+    }
+  }
+
+  sleep(ms) {
+    return new Promise(resolve => ms > 0 ? setTimeout(resolve, ms) : setImmediate(resolve));
+  }
+
+  stop() {
+    this.running = false;
   }
 }
 
-main().catch(err => { log('error', '💥 Fatal error', err.stack || err.message); process.exit(1); });
+// ============================================================================
+// MAIN
+// ============================================================================
+async function main() {
+  hideCursor();
+  clear();
+  
+  // Setup provider & contract
+  const provider = new ethers.providers.JsonRpcProvider(CONFIG.rpcUrl);
+  const wallet = new ethers.Wallet(CONFIG.privateKey, provider);
+  const contract = new ethers.Contract(CONTRACT, ABI, wallet);
+  
+  const dashboard = new Dashboard(wallet.address);
+  dashboard.render();
+  
+  const engine = new MiningEngine(contract, wallet, dashboard);
+  
+  try {
+    // Init
+    dashboard.update({ status: 'init' });
+    await engine.init();
+    
+    // Start epoch monitor in background
+    const monitorPromise = engine.epochMonitor();
+    
+    // Start mining loop (main thread)
+    await engine.mineLoop();
+    
+  } catch (err) {
+    dashboard.update({ status: 'error' });
+    console.error(`\n  💥 Fatal: ${err.message || err}\n`);
+  } finally {
+    engine.stop();
+    dashboard.destroy();
+    showCursor();
+  }
+}
+
+// Graceful shutdown
+process.on('SIGINT', () => {
+  showCursor();
+  console.log('\n\n👋 Shutting down...');
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  showCursor();
+  console.log('\n\n👋 Received SIGTERM...');
+  process.exit(0);
+});
+
+// Run
+main().catch(err => {
+  showCursor();
+  console.error('💥 Unhandled:', err);
+  process.exit(1);
+});
