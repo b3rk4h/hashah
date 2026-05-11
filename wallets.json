@@ -1,0 +1,12 @@
+[
+  {
+    "name": "wallet-1",
+    "privateKey": "0x...",
+    "enabled": true
+  },
+  {
+    "name": "wallet-2", 
+    "privateKey": "0x...",
+    "enabled": true
+  }
+]
